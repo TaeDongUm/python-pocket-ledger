@@ -1,7 +1,6 @@
 """용돈 기입장 명령줄 인터페이스"""
 
 import argparse
-import sqlite3
 import sys
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import closing
@@ -227,9 +226,6 @@ def handle_command_errors(
     def wrapped(args: argparse.Namespace) -> int:
         try:
             return command(args)
-        except sqlite3.Error as exc:
-            message = f"검색 결과를 정렬할 수 없습니다: {exc}"
-            hint = "임시 폴더의 저장 공간과 쓰기 권한을 확인하세요."
         except OSError as exc:
             message = f"데이터 파일을 처리할 수 없습니다: {exc}"
             hint = "표시된 파일 경로와 읽기·쓰기 권한을 확인하세요."

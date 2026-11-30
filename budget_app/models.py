@@ -8,7 +8,12 @@ def new_transaction_id() -> str:
 
 
 def parse_tags(value: str) -> tuple[str, ...]:
-    return tuple(tag for tag in map(str.strip, value.split(",")) if tag)
+    tags = []
+    for item in value.split(","):
+        tag = item.strip()
+        if tag:
+            tags.append(tag)
+    return tuple(tags)
 
 def validate_date(value: str) -> str:
     try:

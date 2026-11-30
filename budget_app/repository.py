@@ -4,7 +4,6 @@ import json
 import os
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict
-from itertools import chain
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, TypeVar
@@ -92,8 +91,14 @@ class JsonlStore:
         self._append_json(self.transactions_path, asdict(transaction))
 
     def append_transactions(self, transactions: Iterable[Transaction]) -> None:
-        all_transactions = chain(self.iter_tranactions(), transactions)
-        self._replace_jsonl(self.transactions_path, (asdict(row) for row in all_transactions))
+        def records() -> Iterator[dict[str, object]]:
+            # 기존 거래를 먼저 기록하고 새 거래를 뒤에 이어 쓴다.
+            for transaction in self.iter_tranactions():
+                yield asdict(transaction)
+            for transaction in transactions:
+                yield asdict(transaction)
+
+        self._replace_jsonl(self.transactions_path, records())
 
     def change_transaction(
         self, transaction_id: str, change: Callable[[Transaction], Transaction | None]

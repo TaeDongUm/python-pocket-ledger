@@ -1,16 +1,24 @@
 """카테고리와 거래 관리 규칙."""
 
-import json
-import sqlite3
-from collections.abc import Generator, Iterator
-from contextlib import closing
-from dataclasses import asdict, replace
+from collections.abc import Generator
+from dataclasses import replace
 from heapq import nlargest, nsmallest
 
 from .models import (
     MonthlySummary, Transaction, new_transaction_id, validate_amount, validate_date, validate_month,
 )
 from .repository import JsonlStore
+
+
+def recent_key(entry: tuple[int, Transaction]) -> tuple[str, int]:
+    """거래 날짜와 기록 위치를 최신순 비교 기준으로 사용한다."""
+    position, transaction = entry
+    return transaction.date, position
+
+
+def expense_key(entry: tuple[str, int]) -> tuple[int, str]:
+    category, amount = entry
+    return -amount, category
 
 
 class CategoryService:
@@ -37,10 +45,15 @@ class CategoryService:
         names = self.list_categories()
         if name not in names:
             raise ValueError(f"등록된 카테고리가 없습니다: {name!r}")
-        if any(transaction.category == name for transaction in self.store.iter_tranactions()):
-            raise ValueError(f"거래에서 사용 중인 카테고리입니다: {name}")
+        for transaction in self.store.iter_tranactions():
+            if transaction.category == name:
+                raise ValueError(f"거래에서 사용 중인 카테고리입니다: {name}")
 
-        self.store.save_categories(existing for existing in names if existing != name)
+        remaining = []
+        for existing in names:
+            if existing != name:
+                remaining.append(existing)
+        self.store.save_categories(remaining)
         return name
 
 
@@ -66,7 +79,10 @@ class TransactionService:
             "date": date, "type": transaction_type, "category": category,
             "amount": amount, "memo": memo, "tags": tags,
         }
-        changes = {name: value for name, value in fields.items() if value is not None}
+        changes = {}
+        for name, value in fields.items():
+            if value is not None:
+                changes[name] = value
         if not changes:
             raise ValueError("수정할 거래 필드를 하나 이상 지정하세요.")
 
@@ -78,7 +94,10 @@ class TransactionService:
         self.store.change_transaction(transaction_id, update_record)
 
     def delete(self, transaction_id: str) -> None:
-        self.store.change_transaction(transaction_id, lambda transaction: None)
+        def remove_record(transaction: Transaction) -> None:
+            return None
+
+        self.store.change_transaction(transaction_id, remove_record)
 
     def get_budget(self, month: str) -> int | None:
         return self.store.load_budgets().get(month)
@@ -88,12 +107,13 @@ class TransactionService:
             raise ValueError("--limit은 양의 정수여야 합니다.")
 
         # 같은 거래 날짜에서는 파일 뒤쪽에 기록된 거래를 먼저 보여준다.
-        newest = nlargest(
-            limit,
-            enumerate(self.store.iter_tranactions()),
-            key=lambda entry: (entry[1].date, entry[0]),
-        )
-        return [transaction for _, transaction in newest]
+        numbered_transactions = enumerate(self.store.iter_tranactions())
+        newest = nlargest(limit, numbered_transactions, key=recent_key)
+
+        transactions = []
+        for position, transaction in newest:
+            transactions.append(transaction)
+        return transactions
 
     def summarize_month(self, month: str, top: int) -> MonthlySummary | None:
         validate_month(month)
@@ -117,9 +137,7 @@ class TransactionService:
         if income == 0 and expenses == 0:
             return None
 
-        top_expenses = nsmallest(
-            top, expenses_by_category.items(), key=lambda entry: (-entry[1], entry[0])
-        )
+        top_expenses = nsmallest(top, expenses_by_category.items(), key=expense_key)
         return MonthlySummary(income, expenses, top_expenses)
 
     def search(
@@ -141,42 +159,27 @@ class TransactionService:
 
         keyword = query.casefold() if query is not None else None
 
-        def matching_rows() -> Iterator[tuple[str, int, str]]:
-            for position, transaction in enumerate(self.store.iter_tranactions()):
-                if start is not None and transaction.date < start:
-                    continue
-                if end is not None and transaction.date > end:
-                    continue
-                if category is not None and transaction.category != category:
-                    continue
-                if transaction_type is not None and transaction.type != transaction_type:
-                    continue
-                if keyword is not None and keyword not in transaction.memo.casefold():
-                    continue
-                if tag is not None and tag not in transaction.tags:
-                    continue
-                yield transaction.date, position, json.dumps(asdict(transaction), ensure_ascii=False)
+        # 전체 파일을 한 줄씩 읽고 조건에 맞는 거래만 보관한다.
+        results: list[tuple[int, Transaction]] = []
+        for position, transaction in enumerate(self.store.iter_tranactions()):
+            if start is not None and transaction.date < start:
+                continue
+            if end is not None and transaction.date > end:
+                continue
+            if category is not None and transaction.category != category:
+                continue
+            if transaction_type is not None and transaction.type != transaction_type:
+                continue
+            if keyword is not None and keyword not in transaction.memo.casefold():
+                continue
+            if tag is not None and tag not in transaction.tags:
+                continue
+            results.append((position, transaction))
 
-        # 빈 경로의 SQLite 데이터베이스는 연결이 닫히면 자동으로 삭제된다.
-        with closing(sqlite3.connect("")) as results:
-            results.execute("PRAGMA temp_store = FILE")
-            results.execute("PRAGMA cache_size = -1024")
-            results.execute("PRAGMA cache_spill = ON")
-            results.execute("""
-                CREATE TABLE matches (
-                    date TEXT,
-                    position INTEGER,
-                    record TEXT NOT NULL,
-                    PRIMARY KEY (date DESC, position DESC)
-                ) WITHOUT ROWID
-            """)
-            results.executemany("INSERT INTO matches VALUES (?, ?, ?)", matching_rows())
-            for (record,) in results.execute(
-                "SELECT record FROM matches ORDER BY date DESC, position DESC"
-            ):
-                fields = json.loads(record)
-                fields["tags"] = tuple(fields["tags"])
-                yield Transaction(**fields)
+        # 날짜가 같으면 파일에서 나중에 기록된 거래가 먼저 나온다.
+        results.sort(key=recent_key, reverse=True)
+        for position, transaction in results:
+            yield transaction
 
     def add(
         self,
