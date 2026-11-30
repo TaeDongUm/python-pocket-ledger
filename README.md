@@ -82,11 +82,11 @@ CSV는 UTF-8과 헤더를 사용합니다. 열 순서는 `date,type,category,amo
 5. 목록과 검색
 - [x] list --limit N 및 기본 제한 건수 구현
 - [x] 거래를 최신순으로 출력
-- [x] 파일 전체를 거래 객체 리스트로 적재하지 않는 정렬·조회 방식 구현
+- [x] 목록은 힙으로 필요한 건수만 유지하고 검색은 일치한 결과만 리스트에 담아 정렬
 - [x] search에 --from, --to, --category, --type, --q, --tag 적용
 - [x] 검색 조건을 동시에 적용하고 결과를 최신순 출력
 - [x] 결과가 없을 때 안내 출력
-- [x] 데이터가 많은 경우에도 스트리밍 처리가 유지되는지 확인
+- [x] 거래 파일 읽기는 제너레이터로 처리 (검색은 일치 결과 전체를 메모리에 보관하며 대용량 측정은 별도 필요)
 
 6. 월별 요약과 예산
 - [x] summary --month YYYY-MM --top N 구현
@@ -153,17 +153,84 @@ cd python-pocket-ledger
 python3 -m budget_app --help
 ```
 
-기존 가계부에 영향을 주지 않도록 새 시연용 폴더를 생성합니다. Bash 또는 zsh에서 다음 명령을 실행합니다.
+프로젝트 루트(README.md가 있는 폴더)에서 실행합니다. 시연용 데이터는 `./demo-data`에 저장하므로 평가자가 VS Code에서 파일을 바로 확인할 수 있습니다.
 
 ```bash
-DEMO="$(mktemp -d)"
-echo "$DEMO"
-python3 -m budget_app --data-dir "$DEMO" list --help
+python3 -m budget_app --data-dir ./demo-data category list
+ls -l ./demo-data
 ```
 
-같은 터미널에서 아래 명령들을 순서대로 실행합니다. 모든 명령에는 `--help`를 붙일 수 있고, 공통 옵션 `--data-dir`은 명령 앞에 둡니다.
+최초 실행 시 카테고리 목록과 함께 저장소 초기화가 이루어집니다.
 
-처음 실행하면 지정 폴더에 `transactions.jsonl`, `categories.jsonl`, `budgets.jsonl`이 생성됩니다.
+```text
+python-pocket-ledger/
+├── budget_app/
+├── demo-data/
+│   ├── transactions.jsonl
+│   ├── categories.jsonl
+│   └── budgets.jsonl
+└── README.md
+```
+
+```bash
+cat ./demo-data/transactions.jsonl
+cat ./demo-data/categories.jsonl
+cat ./demo-data/budgets.jsonl
+```
+
+처음에는 거래와 예산 파일이 비어 있고 카테고리 파일에 기본 카테고리 5개가 저장됩니다. 새 시연을 시작하려면 기존 demo-data 폴더를 직접 삭제하고 위 명령을 다시 실행합니다. 기존 기록을 유지하려면 폴더를 삭제하지 않습니다. 새 시연에서는 실제 거래 ID도 다시 발급받습니다. `demo-data/`는 .gitignore에 추가하는 것을 권장합니다.
+
+모든 명령에는 `--help`를 붙일 수 있고, 공통 옵션 `--data-dir`은 명령 앞에 둡니다.
+
+### 시연에 대응하는 실제 코드
+
+**호출 흐름:** __main__.py → main() → run_command() → JsonlStore.initialize() → run_category()
+
+**`budget_app/cli.py` → `run_command` (초기화 및 category 분기 발췌)**
+
+```python
+@handle_command_errors
+def run_command(args: argparse.Namespace) -> int:
+    store = JsonlStore(args.data_dir)
+    store.initialize()
+    if args.command == "category":
+        run_category(args, CategoryService(store))
+        return 0
+    # 이후 나머지 명령 분기 (생략)
+```
+
+**`budget_app/repository.py` → `JsonlStore.__init__`**
+
+```python
+def __init__(self, data_dir: str | Path) -> None:
+    self.data_dir = Path(data_dir)
+    self.transactions_path = self.data_dir / "transactions.jsonl"
+    self.categories_path = self.data_dir / "categories.jsonl"
+    self.budgets_path = self.data_dir / "budgets.jsonl"
+```
+
+**`budget_app/repository.py` → `initialize`**
+
+```python
+def initialize(self) -> None:
+    """저장 폴더와 파일을 준비하고 기본 카테고리를 등록한다."""
+    self.data_dir.mkdir(parents = True, exist_ok = True)
+
+    for path in (self.transactions_path, self.budgets_path):
+        try:
+            path.touch(exist_ok=False)
+        except FileExistsError:
+            pass
+
+    if not self.categories_path.exists():
+        self.save_categories(DEFAULT_CATEGORIES, initialize=True)
+```
+
+**초보자 설명:**
+
+- 명령을 구분하기 전에 저장소를 초기화하므로 category list로도 세 파일이 생성됩니다. --help는 argparse에서 먼저 종료하므로 저장소를 만들지 않습니다.
+- 생성자는 경로만 설정합니다. mkdir과 touch는 실제 폴더·파일을 생성하며 기존 파일은 유지합니다.
+- categories가 없을 때 기본값을 저장합니다.
 
 ## 2. 카테고리 관리 (category)
 
@@ -172,8 +239,8 @@ python3 -m budget_app --data-dir "$DEMO" list --help
 **기능:** 거래를 분류할 카테고리를 등록하고 조회하거나 삭제합니다.
 
 ```bash
-python3 -m budget_app --data-dir "$DEMO" category list
-python3 -m budget_app --data-dir "$DEMO" category add
+python3 -m budget_app --data-dir ./demo-data category list
+python3 -m budget_app --data-dir ./demo-data category add
 ```
 
 첫 번째 명령의 예상 출력:
@@ -196,8 +263,8 @@ python3 -m budget_app --data-dir "$DEMO" category add
 추가된 카테고리를 조회한 뒤 삭제합니다.
 
 ```bash
-python3 -m budget_app --data-dir "$DEMO" category list
-python3 -m budget_app --data-dir "$DEMO" category remove --name coffee
+python3 -m budget_app --data-dir ./demo-data category list
+python3 -m budget_app --data-dir ./demo-data category remove --name coffee
 ```
 
 ```text
@@ -206,6 +273,78 @@ python3 -m budget_app --data-dir "$DEMO" category remove --name coffee
 
 **확인:** 최초 실행 시 기본 카테고리가 자동 등록됩니다. 빈 이름이나 중복 등록은 차단하며, 거래에서 사용 중인 카테고리는 삭제할 수 없습니다. 카테고리는 별도의 JSONL 파일로 저장됩니다.
 
+### 시연에 대응하는 실제 코드
+
+**호출 흐름:** run_category() → CategoryService.list_categories() / add() / remove() → JsonlStore
+
+**`budget_app/cli.py` → `run_category`**
+
+```python
+def run_category(args: argparse.Namespace, service: CategoryService) -> None:
+    if args.category_command == "add":
+        name = service.add(input("카테고리명: "))
+        print(f"[저장 완료] category={name}")
+    elif args.category_command == "remove":
+        name = service.remove(args.name)
+        print(f"[삭제 완료] category={name}")
+    else:
+        names = service.list_categories()
+        if names:
+            for name in names:
+                print(f"- {name}")
+        else:
+            print("등록된 카테고리가 없습니다. category add로 추가하세요.")
+```
+
+**`budget_app/service.py` → `list_categories`**
+
+```python
+def list_categories(self) -> list[str]:
+    return list(self.store.iter_categories())
+```
+
+**`budget_app/service.py` → `add`**
+
+```python
+def add(self, name: str) -> str:
+    name = name.strip()
+    if not name:
+        raise ValueError("카테고리 이름을 입력하세요.")
+
+    names = self.list_categories()
+    if name in names:
+        raise ValueError(f"이미 등록된 카테고리입니다: {name}")
+    names.append(name)
+    self.store.save_categories(names)
+    return name
+```
+
+**`budget_app/service.py` → `remove`**
+
+```python
+def remove(self, name: str) -> str:
+    name = name.strip()
+    names = self.list_categories()
+    if name not in names:
+        raise ValueError(f"등록된 카테고리가 없습니다: {name!r}")
+    for transaction in self.store.iter_tranactions():
+        if transaction.category == name:
+            raise ValueError(f"거래에서 사용 중인 카테고리입니다: {name}")
+
+    remaining = []
+    for existing in names:
+        if existing != name:
+            remaining.append(existing)
+    self.store.save_categories(remaining)
+    return name
+```
+
+**초보자 설명:**
+
+- CLI에서 add, remove, list를 구분합니다.
+- 카테고리 이름이 비어 있거나 중복이면 ValueError를 발생시킵니다.
+- 삭제할 때 거래를 한 건씩 검사하고 사용 중이면 중단합니다.
+
 ## 3. 거래 추가 (add)
 
 > 관련 기술 설명: 부록 A2, A3, A11.
@@ -213,7 +352,7 @@ python3 -m budget_app --data-dir "$DEMO" category remove --name coffee
 **기능:** 날짜, 수입·지출 유형, 카테고리, 금액, 메모, 태그를 대화형으로 입력받아 저장합니다.
 
 ```bash
-python3 -m budget_app --data-dir "$DEMO" add
+python3 -m budget_app --data-dir ./demo-data add
 ```
 
 첫 번째 거래 A 입력 예시:
@@ -245,6 +384,126 @@ ID_C='<C의 실제 ID>'
 
 **확인:** 날짜, 유형, 양의 정수 금액 및 등록된 카테고리를 검증합니다. 검증에 성공한 거래는 JSONL 파일 끝에 추가되며 프로그램 종료 후에도 유지됩니다. `dataclass`, UUID, 직렬화가 적용됩니다.
 
+### 시연에 대응하는 실제 코드
+
+**호출 흐름:** run_add() → TransactionService.add() → Transaction.__post_init__() → append_transaction()
+
+**`budget_app/cli.py` → `run_add`**
+
+```python
+def run_add(service: TransactionService) -> None:
+    date = input("날짜(YYYY-MM-DD): ").strip()
+    transaction_type = input("타입(income/expense): ").strip()
+    category = input("카테고리: ").strip()
+    amount_text = input("금액(양의 정수): ").strip()
+    try:
+        if not amount_text.isdecimal():
+            raise ValueError
+        amount = int(amount_text)
+    except ValueError:
+        raise ValueError("금액은 15000처럼 0보다 큰 정수로 입력하세요.") from None
+    memo = input("메모(선택): ")
+    tags = parse_tags(input("태그(선택, 쉼표로 구분): "))
+
+    transaction = service.add(
+        date=date,
+        transaction_type=transaction_type,
+        category=category,
+        amount=amount,
+        memo=memo,
+        tags=tags,
+    )
+    print(f"[저장 완료] id={transaction.id}")
+```
+
+**`budget_app/models.py` → `Transaction`**
+
+```python
+@dataclass(frozen=True)
+class Transaction:
+    id: str
+    type: str
+    date: str
+    amount: int
+    category: str
+    memo: str = ""
+    tags: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.id, str) or not self.id.strip():
+            raise ValueError("거래 ID가 비어 있습니다.")
+
+        if self.type not in ("income", "expense"):
+            raise ValueError("거래 타입은 income 또는 expense여야 합니다.")
+        validate_date(self.date)
+        validate_amount(self.amount)
+
+        if not isinstance(self.category, str) or not self.category.strip():
+            raise ValueError("카테고리를 입력하세요.")
+
+        if not isinstance(self.memo, str):
+            raise ValueError("메모는 문자열이어야 합니다.")
+
+        if not isinstance(self.tags, tuple) or any(
+            not isinstance(tag, str) or not tag.strip() for tag in self.tags
+        ):
+            raise ValueError("태그는 비어 있지 않은 문자열의 묶응이어야 합니다.")
+```
+
+**`budget_app/service.py` → `add`**
+
+```python
+def add(
+    self,
+    *,
+    date: str,
+    transaction_type: str,
+    category: str,
+    amount: int,
+    memo: str,
+    tags: tuple[str, ...],
+) -> Transaction:
+    transaction = Transaction(
+        id=new_transaction_id(),
+        type=transaction_type,
+        date=date,
+        amount=amount,
+        category=category,
+        memo=memo,
+        tags=tags,
+    )
+    self._validate_category(category)
+    self.store.append_transaction(transaction)
+    return transaction
+```
+
+**`budget_app/repository.py` → `append_transaction`**
+
+```python
+def append_transaction(self, transaction: Transaction) -> None:
+    self._append_json(self.transactions_path, asdict(transaction))
+```
+
+**`budget_app/repository.py` → `_append_json`**
+
+```python
+@staticmethod
+def _append_json(path: Path, record: dict[str, object]) -> None:
+    line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    with path.open("a+b") as file:
+        if file.seek(0, os.SEEK_END):
+            file.seek(-1, os.SEEK_END)
+            if file.read(1) != b"\n":
+                line = b"\n" + line
+        file.write(line)
+```
+
+**초보자 설명:**
+
+- input()은 문자열을 반환하므로 금액은 int로 변환합니다.
+- dataclass는 생성자를 제공하고 __post_init__에서 모델을 검증합니다. 서비스에서는 등록된 카테고리를 검증합니다.
+- UUID로 거래를 식별하고 asdict → json.dumps → UTF-8 bytes → write 순서로 파일 끝에 추가합니다.
+
 ## 4. 거래 목록 (list)
 
 > 관련 기술 설명: 부록 A4, A5.
@@ -252,8 +511,8 @@ ID_C='<C의 실제 ID>'
 **기능:** 최신 거래부터 지정한 건수만 조회합니다.
 
 ```bash
-python3 -m budget_app --data-dir "$DEMO" list --limit 2
-python3 -m budget_app --data-dir "$DEMO" list
+python3 -m budget_app --data-dir ./demo-data list --limit 2
+python3 -m budget_app --data-dir ./demo-data list
 ```
 
 첫 번째 명령의 예상 출력 (ID는 설명용):
@@ -267,6 +526,73 @@ TX-A | 2024-01-15 | expense | food | 15000 | lunch
 
 **확인:** 거래 날짜가 최근인 순서로 출력됩니다. 같은 날짜라면 나중에 기록된 거래 C가 거래 A보다 먼저 표시됩니다. 파일을 순차적으로 읽고 `heapq.nlargest`로 필요한 건수만 선별합니다.
 
+### 시연에 대응하는 실제 코드
+
+**호출 흐름:** run_command() → list_recent() → iter_tranactions() → nlargest() → print_transactions()
+
+**`budget_app/repository.py` → `iter_tranactions`**
+
+```python
+def iter_tranactions(self) -> Iterator[Transaction]:
+    """거래 파일을 한 줄씩 읽어 Transaction 객체로 변환한다."""
+    return _read_jsonl(self.transactions_path, _parse_transaction)
+```
+
+**`budget_app/repository.py` → `_read_jsonl`**
+
+```python
+def _read_jsonl(path: Path, parse: Callable[[dict[str, Any]], Record]) -> Iterator[Record]:
+    # 줄별로 디코딩해 UTF-8이 깨진 경우에도 정확한 행 번호를 보여준다.
+    with path.open("rb") as file:
+        for line_number, raw_line in enumerate(file, start=1):
+            try:
+                line = raw_line.decode("utf-8")
+                if not line.strip():
+                    continue
+                record = json.loads(line)
+                if not isinstance(record, dict):
+                    raise ValueError("각 행은 JSON 객체여야 합니다.")
+                parsed = parse(record)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"{path.name} {line_number}번째 줄을 읽을 수 없습니다. "
+                    "해당 줄의 UTF-8 인코딩, JSON 형식과 필드 값을 확인하세요."
+                ) from exc
+            yield parsed
+```
+
+**`budget_app/service.py` → `recent_key`**
+
+```python
+def recent_key(entry: tuple[int, Transaction]) -> tuple[str, int]:
+    """거래 날짜와 기록 위치를 최신순 비교 기준으로 사용한다."""
+    position, transaction = entry
+    return transaction.date, position
+```
+
+**`budget_app/service.py` → `list_recent`**
+
+```python
+def list_recent(self, limit: int) -> list[Transaction]:
+    if limit <= 0:
+        raise ValueError("--limit은 양의 정수여야 합니다.")
+
+    # 같은 거래 날짜에서는 파일 뒤쪽에 기록된 거래를 먼저 보여준다.
+    numbered_transactions = enumerate(self.store.iter_tranactions())
+    newest = nlargest(limit, numbered_transactions, key=recent_key)
+
+    transactions = []
+    for position, transaction in newest:
+        transactions.append(transaction)
+    return transactions
+```
+
+**초보자 설명:**
+
+- yield는 거래를 한 건씩 반환합니다.
+- enumerate는 기록 위치와 거래를 함께 제공합니다. recent_key는 날짜와 위치를 비교합니다.
+- nlargest는 전체 데이터를 순회하지만 limit 건만 후보로 유지하므로 메모리 부담을 줄입니다.
+
 ## 5. 거래 검색 (search)
 
 > 관련 기술 설명: 부록 A4, A6.
@@ -274,9 +600,9 @@ TX-A | 2024-01-15 | expense | food | 15000 | lunch
 **기능:** 기간, 카테고리, 유형, 메모 또는 태그를 조합해 원하는 거래를 찾습니다.
 
 ```bash
-python3 -m budget_app --data-dir "$DEMO" search --type expense
-python3 -m budget_app --data-dir "$DEMO" search --from 2024-01-01 --to 2024-01-31 --category food --type expense --q LUNCH --tag meal
-python3 -m budget_app --data-dir "$DEMO" search --q nonexistent
+python3 -m budget_app --data-dir ./demo-data search --type expense
+python3 -m budget_app --data-dir ./demo-data search --from 2024-01-01 --to 2024-01-31 --category food --type expense --q LUNCH --tag meal
+python3 -m budget_app --data-dir ./demo-data search --q nonexistent
 ```
 
 첫 번째 명령은 지출 A와 C를 최신순(C, A)으로 표시합니다. 두 번째 명령의 예상 출력:
@@ -291,7 +617,62 @@ TX-A | 2024-01-15 | expense | food | 15000 | lunch
 검색 조건에 맞는 거래가 없습니다.
 ```
 
-**확인:** 여러 조건이 동시에 적용되며, 메모는 대소문자를 무시한 부분 일치, 태그는 정확히 일치합니다. 검색 결과는 임시 SQLite 저장 공간에서 최신순으로 정렬하며 영구 저장 형식은 JSONL입니다.
+**확인:** 여러 조건이 동시에 적용되며, 메모는 대소문자를 무시한 부분 일치, 태그는 정확히 일치합니다. 검색 결과만 리스트에 담아 최신순으로 정렬하며 영구 저장 형식은 JSONL입니다. 일치 건수에 비례하여 메모리를 사용합니다.
+
+### 시연에 대응하는 실제 코드
+
+**호출 흐름:** run_command() → TransactionService.search() → print_transactions()
+
+**`budget_app/service.py` → `search`**
+
+```python
+def search(
+    self,
+    *,
+    start: str | None = None,
+    end: str | None = None,
+    category: str | None = None,
+    transaction_type: str | None = None,
+    query: str | None = None,
+    tag: str | None = None,
+) -> Generator[Transaction, None, None]:
+    if start is not None:
+        validate_date(start)
+    if end is not None:
+        validate_date(end)
+    if start is not None and end is not None and start > end:
+        raise ValueError("--from은 --to보다 늦을 수 없습니다.")
+
+    keyword = query.casefold() if query is not None else None
+
+    # 전체 파일을 한 줄씩 읽고 조건에 맞는 거래만 보관한다.
+    results: list[tuple[int, Transaction]] = []
+    for position, transaction in enumerate(self.store.iter_tranactions()):
+        if start is not None and transaction.date < start:
+            continue
+        if end is not None and transaction.date > end:
+            continue
+        if category is not None and transaction.category != category:
+            continue
+        if transaction_type is not None and transaction.type != transaction_type:
+            continue
+        if keyword is not None and keyword not in transaction.memo.casefold():
+            continue
+        if tag is not None and tag not in transaction.tags:
+            continue
+        results.append((position, transaction))
+
+    # 날짜가 같으면 파일에서 나중에 기록된 거래가 먼저 나온다.
+    results.sort(key=recent_key, reverse=True)
+    for position, transaction in results:
+        yield transaction
+```
+
+**초보자 설명:**
+
+- 날짜 범위를 검증하고 continue로 검색 조건을 만족하지 않는 거래를 건너뜁니다.
+- casefold로 메모 대소문자를 무시하고, 태그는 튜플 안에서 정확히 일치하는지 검사합니다.
+- 일치한 거래만 리스트에 추가하고 recent_key로 최신순 정렬합니다. SQLite는 사용하지 않습니다.
 
 ## 6. 월별 요약 (summary)
 
@@ -300,8 +681,8 @@ TX-A | 2024-01-15 | expense | food | 15000 | lunch
 **기능:** 특정 월의 총수입·총지출·잔액과 지출 상위 카테고리를 계산합니다.
 
 ```bash
-python3 -m budget_app --data-dir "$DEMO" summary --month 2024-01 --top 2
-python3 -m budget_app --data-dir "$DEMO" summary --month 2024-02
+python3 -m budget_app --data-dir ./demo-data summary --month 2024-01 --top 2
+python3 -m budget_app --data-dir ./demo-data summary --month 2024-02
 ```
 
 첫 번째 명령의 예상 출력:
@@ -323,6 +704,67 @@ python3 -m budget_app --data-dir "$DEMO" summary --month 2024-02
 
 **확인:** 수입과 지출을 구분하여 합산하고 잔액과 카테고리별 지출 순위를 계산합니다. 제너레이터로 거래를 읽고 딕셔너리에 카테고리별 금액을 누적합니다. `--top` 기본값은 5입니다.
 
+### 시연에 대응하는 실제 코드
+
+**호출 흐름:** run_summary() → summarize_month() → MonthlySummary → 출력
+
+**`budget_app/service.py` → `summarize_month`**
+
+```python
+def summarize_month(self, month: str, top: int) -> MonthlySummary | None:
+    validate_month(month)
+    if top <= 0:
+        raise ValueError("--top은 양의 정수여야 합니다.")
+
+    income = expenses = 0
+    expenses_by_category: dict[str, int] = {}
+    for transaction in self.store.iter_tranactions():
+        if transaction.date[:7] != month:
+            continue
+        if transaction.type == "income":
+            income += transaction.amount
+        else:
+            expenses += transaction.amount
+            category = transaction.category
+            expenses_by_category[category] = (
+                expenses_by_category.get(category, 0) + transaction.amount
+            )
+
+    if income == 0 and expenses == 0:
+        return None
+
+    top_expenses = nsmallest(top, expenses_by_category.items(), key=expense_key)
+    return MonthlySummary(income, expenses, top_expenses)
+```
+
+**`budget_app/service.py` → `expense_key`**
+
+```python
+def expense_key(entry: tuple[str, int]) -> tuple[int, str]:
+    category, amount = entry
+    return -amount, category
+```
+
+**`budget_app/models.py` → `MonthlySummary`**
+
+```python
+@dataclass(frozen=True)
+class MonthlySummary:
+    income: int
+    expenses: int
+    top_expenses: list[tuple[str, int]]
+
+    @property
+    def balance(self) -> int:
+        return self.income - self.expenses
+```
+
+**초보자 설명:**
+
+- date[:7]은 YYYY-MM을 가져옵니다.
+- 카테고리를 딕셔너리 키로 사용하여 금액을 합산합니다.
+- 음수 금액을 비교 키로 쓰면 nsmallest가 가장 큰 지출을 먼저 고릅니다.
+
 ## 7. 예산 설정 및 조회 (budget)
 
 > 관련 기술 설명: 부록 A7.
@@ -330,8 +772,8 @@ python3 -m budget_app --data-dir "$DEMO" summary --month 2024-02
 **기능:** 월별 예산을 지정하고 월별 요약에서 사용률 및 초과 금액을 확인합니다.
 
 ```bash
-python3 -m budget_app --data-dir "$DEMO" budget set --month 2024-01 --amount 15000
-python3 -m budget_app --data-dir "$DEMO" summary --month 2024-01 --top 2
+python3 -m budget_app --data-dir ./demo-data budget set --month 2024-01 --amount 15000
+python3 -m budget_app --data-dir ./demo-data summary --month 2024-01 --top 2
 ```
 
 첫 번째 명령의 예상 출력:
@@ -355,6 +797,46 @@ python3 -m budget_app --data-dir "$DEMO" summary --month 2024-01 --top 2
 
 **확인:** 예산이 영구 저장되며 같은 월에 다시 설정하면 기존 값이 갱신됩니다. 사용률은 총지출 ÷ 예산 × 100입니다. 예산보다 많이 지출하면 차액과 함께 경고가 출력됩니다.
 
+### 시연에 대응하는 실제 코드
+
+**호출 흐름:** set_budget() → save_budget() → run_summary()에서 예산 조회 및 경고
+
+**`budget_app/service.py` → `set_budget`**
+
+```python
+def set_budget(self, month: str, amount: int) -> None:
+    self.store.save_budget(validate_month(month), validate_amount(amount))
+```
+
+**`budget_app/repository.py` → `save_budget`**
+
+```python
+def save_budget(self, month: str, amount: int) -> None:
+    budgets = self.load_budgets()
+    budgets[month] = amount
+    self._replace_jsonl(
+        self.budgets_path,
+        ({"month": key, "amount": value} for key, value in budgets.items()),
+    )
+```
+
+**`budget_app/cli.py` → `run_summary` (예산 관련 발췌)**
+
+```python
+    if budget is not None:
+        expenses = summary.expenses if summary is not None else 0
+        # 사용률을 0.1% 단위로 반올림한다.
+        percent, decimal = divmod((expenses * 2000 + budget) // (2 * budget), 10)
+        print(f"예산: {budget}원 (사용률 {percent}.{decimal}%)")
+        if expenses > budget:
+            print(f"[경고] 월 예산을 {expenses - budget}원 초과했습니다.")
+```
+
+**초보자 설명:**
+
+- 월을 키로 사용하므로 같은 월이면 예산이 갱신됩니다.
+- 사용률을 0.1% 단위로 반올림하고 지출이 예산보다 크면 초과액을 출력합니다.
+
 ## 8. 거래 수정 (update)
 
 > 관련 기술 설명: 부록 A3, A9.
@@ -362,8 +844,8 @@ python3 -m budget_app --data-dir "$DEMO" summary --month 2024-01 --top 2
 **기능:** 거래 ID를 사용해 지정한 필드만 변경합니다.
 
 ```bash
-python3 -m budget_app --data-dir "$DEMO" update --id "$ID_A" --amount 12000
-python3 -m budget_app --data-dir "$DEMO" search --category food
+python3 -m budget_app --data-dir ./demo-data update --id "$ID_A" --amount 12000
+python3 -m budget_app --data-dir ./demo-data search --category food
 ```
 
 예상 출력:
@@ -375,6 +857,49 @@ TX-A | 2024-01-15 | expense | food | 12000 | lunch
 
 **확인:** 거래 A의 금액만 변경되며 ID와 나머지 필드는 유지됩니다. 날짜, 유형, 카테고리, 금액, 메모, 태그를 옵션으로 지정할 수 있습니다. 수정 결과를 검증하고 임시 파일에 전체 변경 결과를 기록한 뒤 원본을 교체합니다.
 
+### 시연에 대응하는 실제 코드
+
+**호출 흐름:** TransactionService.update() → replace() → JsonlStore.change_transaction()
+
+**`budget_app/service.py` → `update`**
+
+```python
+def update(
+    self,
+    transaction_id: str,
+    *,
+    date: str | None = None,
+    transaction_type: str | None = None,
+    category: str | None = None,
+    amount: int | None = None,
+    memo: str | None = None,
+    tags: tuple[str, ...] | None = None,
+) -> None:
+    fields = {
+        "date": date, "type": transaction_type, "category": category,
+        "amount": amount, "memo": memo, "tags": tags,
+    }
+    changes = {}
+    for name, value in fields.items():
+        if value is not None:
+            changes[name] = value
+    if not changes:
+        raise ValueError("수정할 거래 필드를 하나 이상 지정하세요.")
+
+    def update_record(transaction: Transaction) -> Transaction:
+        updated = replace(transaction, **changes)
+        self._validate_category(updated.category)
+        return updated
+
+    self.store.change_transaction(transaction_id, update_record)
+```
+
+**초보자 설명:**
+
+- None은 입력하지 않은 옵션이라는 뜻입니다. changes에는 사용자가 지정한 값만 담습니다.
+- frozen 거래 객체를 직접 변경하지 않고 replace로 새 객체를 생성하며 검증도 다시 수행합니다.
+- 실제 파일 교체는 다음 삭제 시연의 공통 저장 코드에서 확인합니다.
+
 ## 9. 거래 삭제 (delete)
 
 > 관련 기술 설명: 부록 A9.
@@ -382,8 +907,8 @@ TX-A | 2024-01-15 | expense | food | 12000 | lunch
 **기능:** ID에 해당하는 거래를 삭제합니다.
 
 ```bash
-python3 -m budget_app --data-dir "$DEMO" delete --id "$ID_C"
-python3 -m budget_app --data-dir "$DEMO" list
+python3 -m budget_app --data-dir ./demo-data delete --id "$ID_C"
+python3 -m budget_app --data-dir ./demo-data list
 ```
 
 예상 출력:
@@ -396,6 +921,77 @@ TX-B | 2024-01-10 | income | salary | 50000 | allowance
 
 **확인:** 거래 C만 삭제되고 나머지 거래는 유지됩니다. 없는 ID는 오류로 처리합니다. 수정과 동일하게 임시 파일에 남은 거래를 기록하고 원본을 원자적으로 교체합니다.
 
+### 시연에 대응하는 실제 코드
+
+**호출 흐름:** TransactionService.delete() → change_transaction() → _replace_jsonl()
+
+**`budget_app/service.py` → `delete`**
+
+```python
+def delete(self, transaction_id: str) -> None:
+    def remove_record(transaction: Transaction) -> None:
+        return None
+
+    self.store.change_transaction(transaction_id, remove_record)
+```
+
+**`budget_app/repository.py` → `change_transaction`**
+
+```python
+def change_transaction(
+    self, transaction_id: str, change: Callable[[Transaction], Transaction | None]
+) -> None:
+    def records() -> Iterator[dict[str, object]]:
+        found = False
+        for transaction in self.iter_tranactions():
+            if transaction.id == transaction_id:
+                if found:
+                    raise ValueError(f"거래 ID가 중복되어 있습니다: {transaction_id}")
+                found = True
+                changed = change(transaction)
+                if changed is not None:
+                    yield asdict(changed)
+            else:
+                yield asdict(transaction)
+        if not found:
+            raise ValueError(f"해당 ID의 거래가 없습니다: {transaction_id}")
+
+    self._replace_jsonl(self.transactions_path, records())
+```
+
+**`budget_app/repository.py` → `_replace_jsonl`**
+
+```python
+def _replace_jsonl(
+    self, path: Path, records: Iterable[dict[str, object]], *, initialize: bool = False
+) -> None:
+    """완성된 JSONL 파일을 반영하고 임시 파일을 정리한다."""
+    with NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=self.data_dir, delete=False
+    ) as file:
+        temp_path = Path(file.name)
+        try:
+            for record in records:
+                file.write(json.dumps(record, ensure_ascii=False) + "\n")
+            file.close()
+            if initialize:
+                # 다른 실행에서 먼저 만든 파일이 있으면 그대로 사용한다.
+                try:
+                    os.link(temp_path, path)
+                except FileExistsError:
+                    pass
+            else:
+                os.replace(temp_path, path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+```
+
+**초보자 설명:**
+
+- 삭제 함수는 대상 거래에 대해 None을 반환합니다. 따라서 해당 행은 yield하지 않습니다.
+- 수정 또는 삭제 대상을 제외한 모든 거래를 임시 파일에 기록합니다. ID가 없거나 중복이면 오류를 발생시킵니다.
+- 기록이 모두 성공하면 os.replace로 원본을 교체하고 finally에서 임시 파일을 정리합니다.
+
 ## 10. CSV 가져오기 (import)
 
 > 관련 기술 설명: 부록 A10, A11.
@@ -405,14 +1001,14 @@ TX-B | 2024-01-10 | income | salary | 50000 | allowance
 시연용 CSV를 생성합니다.
 
 ```bash
-cat > "$DEMO/import.csv" <<'CSV'
+cat > "./demo-data/import.csv" <<'CSV'
 date,type,category,amount,memo,tags
 2024-01-20,expense,food,3000,snack,meal
 2024-01-21,expense,transport,2000,subway,commute
 CSV
 
-python3 -m budget_app --data-dir "$DEMO" import --from "$DEMO/import.csv"
-python3 -m budget_app --data-dir "$DEMO" list
+python3 -m budget_app --data-dir ./demo-data import --from "./demo-data/import.csv"
+python3 -m budget_app --data-dir ./demo-data list
 ```
 
 예상 출력:
@@ -427,6 +1023,80 @@ TX-B | 2024-01-10 | income | salary | 50000 | allowance
 
 **확인:** 기존 두 건에 새 거래 두 건이 추가됩니다. 가져온 거래에는 새로운 UUID가 부여됩니다. 한 행이라도 잘못되면 모든 추가를 취소하며, 기존 파일을 보존합니다. 동일한 CSV를 반복해서 가져오면 중복 등록될 수 있습니다.
 
+### 시연에 대응하는 실제 코드
+
+**호출 흐름:** import_csv() → CSV 행 검증 및 Transaction 생성 → append_transactions() → _replace_jsonl()
+
+**`budget_app/csv_io.py` → `import_csv`**
+
+```python
+def import_csv(store: JsonlStore, source: Path) -> int:
+    categories = set(store.iter_categories())
+    count = 0
+    with source.open(encoding="utf-8-sig", newline="") as file:
+        reader = csv.reader(file, strict=True)
+
+        def transactions() -> Iterator[Transaction]:
+            nonlocal count
+            try:
+                header = next(reader, [])
+                if tuple(header[:4]) != CSV_FIELDS[:4] or header[4:] not in (
+                    [], ["memo"], ["tags"], ["memo", "tags"]
+                ):
+                    raise ValueError("date,type,category,amount 헤더와 선택 열 memo,tags를 확인하세요.")
+                for row in reader:
+                    if not row:
+                        continue
+                    if len(row) != len(header):
+                        raise ValueError("헤더와 데이터 열 개수가 다릅니다.")
+                    fields = dict(zip(header, row))
+                    category = fields["category"].strip()
+                    if category not in categories:
+                        raise ValueError(f"등록된 카테고리가 없습니다: {category!r}")
+                    amount = fields["amount"].strip()
+                    if not amount.isdecimal():
+                        raise ValueError("금액은 양의 정수로 입력하세요.")
+                    transaction = Transaction(
+                        id=new_transaction_id(),
+                        date=fields["date"].strip(),
+                        type=fields["type"].strip(),
+                        category=category,
+                        amount=int(amount),
+                        memo=fields.get("memo", ""),
+                        tags=parse_tags(fields.get("tags", "")),
+                    )
+                    count += 1
+                    yield transaction
+            except (csv.Error, UnicodeError, ValueError) as exc:
+                raise ValueError(f"{source} {max(1, reader.line_num)}행 부근: {exc}") from exc
+
+        records = transactions()
+        first = next(records, None)
+        if first is not None:
+            store.append_transactions(chain((first,), records))
+    return count
+```
+
+**`budget_app/repository.py` → `append_transactions`**
+
+```python
+def append_transactions(self, transactions: Iterable[Transaction]) -> None:
+    def records() -> Iterator[dict[str, object]]:
+        # 기존 거래를 먼저 기록하고 새 거래를 뒤에 이어 쓴다.
+        for transaction in self.iter_tranactions():
+            yield asdict(transaction)
+        for transaction in transactions:
+            yield asdict(transaction)
+
+    self._replace_jsonl(self.transactions_path, records())
+```
+
+**초보자 설명:**
+
+- csv.reader로 한 행씩 읽으며 헤더와 값을 검사합니다.
+- 각 행에서 UUID를 새로 발급하고 yield합니다.
+- 기존 거래와 신규 거래 모두 임시 파일에 작성한 뒤 정상 완료 시 교체합니다.
+
 ## 11. CSV 내보내기 (export)
 
 > 관련 기술 설명: 부록 A10.
@@ -434,15 +1104,15 @@ TX-B | 2024-01-10 | income | salary | 50000 | allowance
 **기능:** 지정한 월 또는 기간에 해당하는 거래를 CSV로 저장합니다.
 
 ```bash
-python3 -m budget_app --data-dir "$DEMO" export --out "$DEMO/export.csv" --month 2024-01
-cat "$DEMO/export.csv"
-python3 -m budget_app --data-dir "$DEMO" export --out "$DEMO/range.csv" --from 2024-01-20 --to 2024-01-21
+python3 -m budget_app --data-dir ./demo-data export --out "./demo-data/export.csv" --month 2024-01
+cat "./demo-data/export.csv"
+python3 -m budget_app --data-dir ./demo-data export --out "./demo-data/range.csv" --from 2024-01-20 --to 2024-01-21
 ```
 
-첫 번째 명령의 예상 출력 (폴더 경로는 실행마다 다름):
+첫 번째 명령의 예상 출력:
 
 ```text
-[완료] /.../export.csv (4건)
+[완료] demo-data/export.csv (4건)
 ```
 
 생성된 CSV 내용:
@@ -459,6 +1129,67 @@ date,type,category,amount,memo,tags
 
 **확인:** 날짜 조건에 맞는 거래만 CSV에 기록합니다. 원본 가계부 데이터는 변경되지 않습니다. UTF-8 및 헤더 포함 규격을 사용하며 파일 기록이 성공한 후 출력 경로를 교체합니다.
 
+### 시연에 대응하는 실제 코드
+
+**호출 흐름:** export_csv() → 기간 검증 → csv.writer → os.replace()
+
+**`budget_app/csv_io.py` → `export_csv`**
+
+```python
+def export_csv(
+    store: JsonlStore,
+    destination: Path,
+    *,
+    month: str | None,
+    start: str | None,
+    end: str | None,
+) -> int:
+    if month is not None:
+        validate_month(month)
+        if start is not None or end is not None:
+            raise ValueError("--month와 --from/--to는 둘 중 하나만 지정하세요.")
+    elif start is None or end is None:
+        raise ValueError("--month 또는 --from과 --to를 함께 지정하세요.")
+    else:
+        validate_date(start)
+        validate_date(end)
+        if start > end:
+            raise ValueError("--from은 --to보다 늦을 수 없습니다.")
+
+    if destination.resolve() in {
+        path.resolve() for path in (store.transactions_path, store.categories_path, store.budgets_path)
+    }:
+        raise ValueError("가계부 저장 파일을 출력 경로로 사용할 수 없습니다.")
+
+    count = 0
+    temp_path = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="", dir=destination.parent, delete=False
+        ) as file:
+            temp_path = Path(file.name)
+            writer = csv.writer(file)
+            writer.writerow(CSV_FIELDS)
+            for row in store.iter_tranactions():
+                if month is not None and row.date[:7] != month:
+                    continue
+                if start is not None and end is not None and not start <= row.date <= end:
+                    continue
+                writer.writerow((row.date, row.type, row.category, row.amount, row.memo, ",".join(row.tags)))
+                count += 1
+        os.replace(temp_path, destination)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+    return count
+```
+
+**초보자 설명:**
+
+- 월 또는 날짜 범위를 검사합니다.
+- 조건을 만족한 거래만 CSV 필드 순서대로 씁니다. 태그는 쉼표로 연결합니다.
+- 완성된 CSV를 출력 경로로 교체합니다.
+
 ## 12. 오류 처리 및 데이터 안전성 확인
 
 > 관련 기술 설명: 부록 A9, A12.
@@ -468,8 +1199,8 @@ date,type,category,amount,memo,tags
 ### 사용 중 카테고리 삭제 및 없는 ID
 
 ```bash
-python3 -m budget_app --data-dir "$DEMO" category remove --name salary
-python3 -m budget_app --data-dir "$DEMO" delete --id not-found
+python3 -m budget_app --data-dir ./demo-data category remove --name salary
+python3 -m budget_app --data-dir ./demo-data delete --id not-found
 ```
 
 예상 출력:
@@ -489,20 +1220,20 @@ python3 -m budget_app --data-dir "$DEMO" delete --id not-found
 첫 행은 정상, 두 번째 행은 미등록 카테고리로 작성합니다.
 
 ```bash
-cat > "$DEMO/invalid.csv" <<'CSV'
+cat > "./demo-data/invalid.csv" <<'CSV'
 date,type,category,amount,memo,tags
 2024-01-22,expense,food,1000,valid,meal
 2024-01-23,expense,unknown,2000,invalid,
 CSV
 
-python3 -m budget_app --data-dir "$DEMO" import --from "$DEMO/invalid.csv"
-python3 -m budget_app --data-dir "$DEMO" list
+python3 -m budget_app --data-dir ./demo-data import --from "./demo-data/invalid.csv"
+python3 -m budget_app --data-dir ./demo-data list
 ```
 
-예상 출력 (파일 경로는 실행마다 다름):
+예상 출력:
 
 ```text
-[오류] /.../invalid.csv 3행 부근: 등록된 카테고리가 없습니다: 'unknown'
+[오류] demo-data/invalid.csv 3행 부근: 등록된 카테고리가 없습니다: 'unknown'
 [힌트] 가져오기 전체가 취소되었습니다. 입력 파일을 확인하세요.
 ```
 
@@ -511,13 +1242,72 @@ python3 -m budget_app --data-dir "$DEMO" list
 ### 잘못된 옵션과 종료 코드
 
 ```bash
-python3 -m budget_app --data-dir "$DEMO" list --limit 0
+python3 -m budget_app --data-dir ./demo-data list --limit 0
 echo $?
 ```
 
 종료 코드는 2입니다. 정상 명령은 0, 실행 중 처리된 오류는 1을 반환합니다.
 
 **확인:** 스택트레이스 대신 오류 원인과 해결 힌트가 출력됩니다. 수정·삭제·가져오기 중 실패하면 교체 이전의 기존 파일이 유지됩니다.
+
+### 시연에 대응하는 실제 코드
+
+**호출 흐름:** run_command() 실행 → 예외 발생 → handle_command_errors() → 오류/힌트/종료 코드
+
+**`budget_app/cli.py` → `handle_command_errors`**
+
+```python
+def handle_command_errors(
+    command: Callable[[argparse.Namespace], int],
+) -> Callable[[argparse.Namespace], int]:
+    @wraps(command)
+    def wrapped(args: argparse.Namespace) -> int:
+        try:
+            return command(args)
+        except OSError as exc:
+            message = f"데이터 파일을 처리할 수 없습니다: {exc}"
+            hint = "표시된 파일 경로와 읽기·쓰기 권한을 확인하세요."
+        except ValueError as exc:
+            message = str(exc)
+            hint = VALIDATION_HINTS.get(args.command, "--help로 사용 방법을 확인하세요.")
+        except EOFError:
+            message = "필수 입력이 끝나기 전에 입력이 종료되었습니다."
+            hint = "명령을 다시 실행하고 안내에 따라 입력하세요."
+        except KeyboardInterrupt:
+            message = "명령 실행이 중단되었습니다."
+            hint = "작업을 계속하려면 명령을 다시 실행하세요."
+
+        print(f"[오류] {message}", file=sys.stderr)
+        print(f"[힌트] {hint}", file=sys.stderr)
+        return 1
+
+    return wrapped
+```
+
+**`budget_app/cli.py` → `LedgerArgumentParser.error`**
+
+```python
+def error(self, message: str) -> None:
+    self.print_usage(sys.stderr)
+    self.exit(2, f"[오류] {message}\n[힌트] --help로 사용 방법을 확인하세요.\n")
+```
+
+**`budget_app/__main__.py` → `프로그램 진입점`**
+
+```python
+"""python -m budget_app 실행 진입점"""
+
+from .cli import main
+
+if __name__=="__main__":
+    raise SystemExit(main())
+```
+
+**초보자 설명:**
+
+- 데코레이터는 기존 함수를 감싸서 여러 기능의 오류를 공통으로 처리합니다.
+- @wraps는 원래 함수의 메타데이터를 유지합니다.
+- 실행 중 오류는 1, argparse 옵션 오류는 2, 정상 실행은 0을 반환합니다.
 
 ### 구현 범위
 
@@ -793,16 +1583,22 @@ flowchart TD
 미션 요구: 날짜 최신순, 같은 날짜는 파일에 뒤늦게 기록된 거래 우선, `--limit` 기본 10건, 전체 적재 금지.
 
 ```python
-# service.py
-newest = nlargest(
-    limit,
-    enumerate(self.store.iter_tranactions()),
-    key=lambda entry: (entry[1].date, entry[0]),
-)
-return [transaction for _, transaction in newest]
+# service.py (발췌)
+def recent_key(entry: tuple[int, Transaction]) -> tuple[str, int]:
+    position, transaction = entry
+    return transaction.date, position
+
+# list_recent 내부
+numbered_transactions = enumerate(self.store.iter_tranactions())
+newest = nlargest(limit, numbered_transactions, key=recent_key)
+
+transactions = []
+for position, transaction in newest:
+    transactions.append(transaction)
+return transactions
 ```
 
-`enumerate()`는 `(인덱스, 거래)`를 제공한다. `lambda`는 비교 키 `(날짜, 인덱스)`를 반환한다. YYYY-MM-DD가 검증되므로 문자열 날짜 순서는 실제 날짜 순서와 같다. `entry[0]`은 같은 날짜의 기록 순서를 비교한다.
+`enumerate()`는 (기록 위치, 거래) 쌍을 제공한다. `recent_key`는 (날짜, 기록 위치)를 비교 키로 반환한다. 날짜가 같으면 더 큰 기록 위치가 최신이다. YYYY-MM-DD가 검증되므로 문자열 날짜 순서는 실제 날짜 순서와 같다.
 
 ### 최소 힙 동작
 
@@ -822,49 +1618,58 @@ return [transaction for _, transaction in newest]
 
 N개 거래, K개 후보에서 파일 순회와 힙 관리 비용은 일반적으로 O(N log K), 후보 메모리는 O(K)다. K=1이면 O(N), K가 N에 가까우면 메모리 절감 효과가 작다. 전체 데이터 리스트를 먼저 만들어야 할 필요는 없다. 다만 인덱스가 없는 JSONL이라 모든 날짜를 비교해야 한다.
 
-## A6. 거래 검색: 임시 SQLite
+## A6. 거래 검색: 제너레이터 + 리스트 정렬
 
-조건에 맞는 거래를 전부 보여줘야 하므로 결과 개수가 고정되어 있지 않다. 힙 K건으로는 전체 출력 요구를 만족할 수 없다. 전체 결과 리스트를 정렬하면 일치 거래 수만큼 Python 객체가 메모리에 남는다.
+검색은 기간, 카테고리, 유형, 메모, 태그 조건을 모두 만족하는 거래를 보여준다. 기존 임시 SQLite 방식은 제거했다. 파일 자체는 제너레이터로 한 줄씩 읽고, 조건을 통과한 결과만 리스트에 저장한 뒤 Python의 sort로 최신순 정렬한다.
 
 ```python
-# service.py (핵심 부분)
-def matching_rows():
-    for position, transaction in enumerate(self.store.iter_tranactions()):
-        # 날짜, 유형, 카테고리 등 조건 검사 (생략)
-        yield transaction.date, position, json.dumps(asdict(transaction), ensure_ascii=False)
+# service.py의 search 내부 (조건 검증 부분 생략)
+# 전체 파일을 한 줄씩 읽고 조건에 맞는 거래만 보관한다.
+results: list[tuple[int, Transaction]] = []
+for position, transaction in enumerate(self.store.iter_tranactions()):
+    if start is not None and transaction.date < start:
+        continue
+    if end is not None and transaction.date > end:
+        continue
+    if category is not None and transaction.category != category:
+        continue
+    if transaction_type is not None and transaction.type != transaction_type:
+        continue
+    if keyword is not None and keyword not in transaction.memo.casefold():
+        continue
+    if tag is not None and tag not in transaction.tags:
+        continue
+    results.append((position, transaction))
 
-with closing(sqlite3.connect("")) as results:
-    results.execute("PRAGMA temp_store = FILE")
-    results.execute("PRAGMA cache_size = -1024")
-    results.execute("PRAGMA cache_spill = ON")
-    # matches 테이블 생성 후 다음 구문 실행
-    results.executemany("INSERT INTO matches VALUES (?, ?, ?)", matching_rows())
-    for (record,) in results.execute(
-        "SELECT record FROM matches ORDER BY date DESC, position DESC"
-    ):
-        fields = json.loads(record)
-        fields["tags"] = tuple(fields["tags"])
-        yield Transaction(**fields)
+# 날짜가 같으면 파일에서 나중에 기록된 거래가 먼저 나온다.
+results.sort(key=recent_key, reverse=True)
+for position, transaction in results:
+    yield transaction
 ```
-
-실제 `matches` 테이블은 `(date DESC, position DESC)` 복합 기본키를 가진 WITHOUT ROWID 테이블이다. 일치 행을 기록할 때 키 순서를 유지하고 정렬된 순서로 출력한다. 빈 경로의 SQLite DB는 임시이며 연결이 닫히면 제거된다.
 
 ```mermaid
 flowchart TD
-    A[(JSONL 거래 파일)] --> B[제너레이터로 전체 순회]
+    A[(JSONL 거래 파일)] --> B[제너레이터로 한 건씩 읽기]
     B --> C{검색 조건 일치?}
-    C -->|아니오| B
-    C -->|예| D[날짜·위치·JSON 문자열 생성]
-    D --> E[(임시 SQLite)]
-    E --> F[ORDER BY 최신순]
-    F --> G[JSON 복원 및 순차 출력]
+    C -->|아니오| D[건너뛰기]
+    C -->|예| E[결과 리스트에 추가]
+    D --> F[다음 거래]
+    E --> F
+    F -->|파일 끝| G[sort로 최신순 정렬]
+    F -->|남은 거래 있음| B
+    G --> H[yield로 순서대로 반환]
 ```
 
-### 왜 DB가 메모리 효율을 개선할 수 있나?
+`continue`는 현재 거래를 건너뛴다. 조건을 모두 통과한 거래만 append한다. `recent_key`는 목록 조회와 같은 비교 함수이고, reverse=True를 사용하여 큰 날짜와 위치부터 출력한다.
 
-Python의 리스트는 객체에 대한 참조들을 RAM에 유지하며, 거래 객체와 내부 문자열도 메모리를 점유한다. SQLite는 데이터를 페이지 단위로 저장하고 일부 페이지만 메모리에 캐시하며 필요에 따라 디스크를 사용한다. 캐시 설정은 메모리 사용 목표이지 전체 프로세스 메모리의 절대 제한이 아니다. SQLite는 별도 서버 설치가 필요 없고 Python 표준 라이브러리에 포함된다.
+### 선택 이유와 한계
 
-임시 DB에 다시 직렬화한다는 의미는 JSONL을 읽어 Transaction으로 복원한 뒤 `asdict()` → `json.dumps()` → SQL INSERT의 텍스트 필드에 저장하는 것이다. 출력 시 다시 파싱한다. 이 과정은 비용을 추가한다. 최신 K건만 필요할 때는 DB에 기록할 이유가 적으므로 힙을 사용한다. 따라서 이 프로그램도 검색 과정에서 DB를 사용하지만 영구 저장은 JSONL이다. CSV 가져오기에는 SQLite를 사용하지 않는다.
+| 방식 | 장점 | 단점 |
+| --- | --- | --- |
+| 리스트 + sort (현재) | 코드가 단순하며 추가 직렬화와 DB 쓰기가 필요 없음 | 일치 결과 M건을 메모리에 보관 |
+| 임시 SQLite (기존) | 디스크를 활용해 많은 결과를 정렬 가능 | DB 구성, 추가 직렬화 및 I/O 비용 |
+
+전체 거래 수 N, 일치 건수 M일 때 최악 시간은 O(N + M log M), 추가 메모리는 O(M)이다. 검색 조건 없이 모두 일치하면 전체 거래를 메모리에 보관할 수 있다. 따라서 파일 읽기는 스트리밍이지만 검색 정렬 단계는 완전한 스트리밍이 아니다. 대규모 결과를 반드시 메모리 제한 내에서 정렬하려면 외부 정렬이나 디스크 기반 정렬이 필요하다. 목록은 제한 K건만 반환하므로 기존 힙 방식을 유지했다.
 
 ### 다른 설계: SQLite를 영구 저장소로 사용
 
@@ -909,9 +1714,11 @@ for transaction in self.store.iter_tranactions():
 딕셔너리는 카테고리 이름을 키, 해당 지출 합계를 값으로 매핑하므로 같은 카테고리의 합계를 쉽게 누적한다. 예를 들어 food 15,000원 다음 food 5,000원이 들어오면 기존 15,000원에 더해 20,000원으로 갱신한다. 키가 없으면 get의 기본값 0을 사용한다.
 
 ```python
-top_expenses = nsmallest(
-    top, expenses_by_category.items(), key=lambda entry: (-entry[1], entry[0])
-)
+def expense_key(entry: tuple[str, int]) -> tuple[int, str]:
+    category, amount = entry
+    return -amount, category
+
+top_expenses = nsmallest(top, expenses_by_category.items(), key=expense_key)
 ```
 
 금액에 음수를 붙이면 가장 큰 지출이 가장 작은 비교 키를 갖게 된다. 동률은 카테고리 이름의 오름차순으로 결정된다. 전체 거래는 순회하지만 합계 변수와 C개 카테고리의 딕셔너리만 유지한다. 메모리는 O(C), 거래 순회는 O(N)이다. 인덱스가 없기 때문에 10만 건일 때 파일 읽기 자체는 여전히 병목이다.
@@ -922,12 +1729,12 @@ top_expenses = nsmallest(
 
 ```python
 # service.py (발췌)
-if any(transaction.category == name
-       for transaction in self.store.iter_tranactions()):
-    raise ValueError(f"거래에서 사용 중인 카테고리입니다: {name}")
+for transaction in self.store.iter_tranactions():
+    if transaction.category == name:
+        raise ValueError(f"거래에서 사용 중인 카테고리입니다: {name}")
 ```
 
-카테고리 목록은 일반적으로 작아서 리스트로 관리한다. 등록 시 이름의 공백과 중복을 검사한다. 삭제 시 해당 카테고리를 참조하는 거래가 하나라도 있으면 중단한다. any는 처음 참인 값에서 단락 평가를 하므로 사용 중인 항목을 찾으면 더 이상 읽을 필요가 없다. 참조 무결성을 지키기 위한 정책이다. 대체 카테고리 지정 기능은 구현하지 않았다.
+카테고리 목록은 일반적으로 작아서 리스트로 관리한다. 등록 시 이름의 공백과 중복을 검사한다. 삭제 시 해당 카테고리를 참조하는 거래가 하나라도 있으면 중단한다. 사용 중인 항목을 발견하면 즉시 오류를 발생시키므로 더 이상 읽을 필요가 없다. 참조 무결성을 지키기 위한 정책이다. 대체 카테고리 지정 기능은 구현하지 않았다.
 
 ## A9. 거래 수정·삭제: 임시 파일과 원자적 교체
 
@@ -1012,11 +1819,16 @@ date,type,category,amount,memo,tags
 ```python
 # repository.py
 def append_transactions(self, transactions: Iterable[Transaction]) -> None:
-    all_transactions = chain(self.iter_tranactions(), transactions)
-    self._replace_jsonl(self.transactions_path, (asdict(row) for row in all_transactions))
+    def records() -> Iterator[dict[str, object]]:
+        for transaction in self.iter_tranactions():
+            yield asdict(transaction)
+        for transaction in transactions:
+            yield asdict(transaction)
+
+    self._replace_jsonl(self.transactions_path, records())
 ```
 
-`chain`은 기존 거래가 끝날 때까지 소비한 뒤 CSV에서 생성한 거래를 이어서 소비한다. 기존 거래 + 가져오는 거래를 임시 JSONL 파일에 기록하고 모두 성공하면 교체한다. CSV 처리 중 오류가 하나라도 발생하면 임시 파일을 제거하므로 정상 처리했던 앞선 행도 반영하지 않는다. 이는 가져오기 연산 단위의 원자성이다.
+첫 번째 반복문은 기존 거래를 읽고, 두 번째 반복문은 CSV에서 가져온 거래를 이어서 읽는다. 기존 거래 + 가져오는 거래를 임시 JSONL 파일에 기록하고 모두 성공하면 교체한다. CSV 처리 중 오류가 하나라도 발생하면 임시 파일을 제거하므로 정상 처리했던 앞선 행도 반영하지 않는다. 이는 가져오기 연산 단위의 원자성이다.
 
 예를 들어 기존 A, B가 있고 CSV의 C는 정상, D는 잘못된 카테고리라면 최종 파일은 A, B로 유지된다. 오류 위치는 CSV 파일과 행 번호 부근으로 표시한다. 부분 반영 정책은 현재 제공하지 않는다.
 
@@ -1085,7 +1897,7 @@ def run_command(args):
 
 중앙 데코레이터는 여러 기능에 공통된 **예외의 표현과 종료 코드**에 집중한다. 날짜와 금액 검증은 모델, 카테고리 등록 여부는 서비스, CSV 컬럼 검사는 CSV 모듈에 남긴다. 모든 검증을 데코레이터 하나에 넣으면 명령별 조건이 뒤섞여 유지보수가 어려워진다.
 
-실제 코드에서는 ValueError, OSError, sqlite3.Error, EOFError, KeyboardInterrupt를 처리하며 명령별 힌트를 제공한다. argparse의 입력 오류 처리는 LedgerArgumentParser가 담당한다.
+실제 코드에서는 ValueError, OSError, EOFError, KeyboardInterrupt를 처리하며 명령별 힌트를 제공한다. argparse의 입력 오류 처리는 LedgerArgumentParser가 담당한다.
 
 | 종료 코드 | 의미 |
 | --- | --- |
@@ -1106,12 +1918,12 @@ def run_command(args):
 | --- | --- | --- |
 | add | 객체 + UUID + JSONL append | 원본 전체 재작성 없이 추가 |
 | list | 제너레이터 + nlargest | 최신 K건만 메모리에 유지 |
-| search | 제너레이터 + 임시 SQLite | 일치하는 모든 결과를 정렬 |
+| search | 제너레이터 + 리스트 + sort | 일치하는 모든 결과를 최신순 정렬 |
 | summary | 제너레이터 + 딕셔너리 + nsmallest | 카테고리별 합계 누적 및 TOP N |
-| category | 리스트 + any + 임시 JSONL | 작은 목록 관리, 사용 중 삭제 차단 |
+| category | 리스트 + for 반복문 + 임시 JSONL | 작은 목록 관리, 사용 중 삭제 차단 |
 | budget | 월별 딕셔너리 + 임시 JSONL | 월 키로 예산 관리 |
 | update/delete | 제너레이터 + 임시 JSONL + os.replace | 전체 변경 결과의 안전한 반영 |
-| import | CSV reader + 제너레이터 + chain + 임시 JSONL | 일괄 추가 실패 시 원본 보존 |
+| import | CSV reader + 제너레이터 + 임시 JSONL | 일괄 추가 실패 시 원본 보존 |
 | export | 제너레이터 + CSV writer + 임시 CSV | 일치 거래 순차 기록 및 안전한 교체 |
 
 ## A14. 10만 건 규모에서 예상되는 병목과 개선 방안
@@ -1122,19 +1934,19 @@ N = 전체 거래 수, K = 목록 제한 건수, M = 검색 일치 건수, C = �
 | --- | --- | --- | --- |
 | add | 한 건 기록 + 카테고리 검사 | 한 거래 | 동시 쓰기 정책, 안정적 append |
 | list | O(N log K) | O(K) 후보 | 영구 날짜 인덱스 |
-| search | 전체 스캔 + M건 삽입·정렬 (대략 O(N + M log M)) | 임시 DB O(M), 페이지 캐시 | 영구 DB 인덱스와 페이지네이션 |
+| search | 전체 스캔 + M건 정렬 O(N + M log M) | O(M) 결과 리스트 | 외부 정렬 또는 영구 인덱스·페이지네이션 |
 | summary | O(N) 스캔 + TOP 선정 | O(C) 집계 | 월별 파티션 또는 집계 캐시 |
 | update/delete | O(N) 읽기·재작성 | O(N) 임시 디스크 | DB 트랜잭션 |
 | import | O(N + 추가 건수) | 전체 새 파일 크기 | DB 일괄 트랜잭션 |
 | export | O(N) 스캔 | 출력 CSV 크기 | 기간 인덱스 |
 
-시간 복잡도는 알고리즘 구조에 대한 예상이며 실제 실행 시간과 메모리를 측정한 결과는 아니다. 검증하려면 같은 데이터 분포에서 1천, 1만, 10만 건을 생성해 각 명령에 걸린 시간을 time.perf_counter로, Python 할당 메모리를 tracemalloc으로 기록하고, 프로세스 RSS 및 임시 파일 크기도 비교한다. tracemalloc은 SQLite 내부 C 메모리 전체를 보여주지는 않는다. 같은 조건에서 K와 검색 일치 비율을 바꾸어 반복 측정한다.
+시간 복잡도는 알고리즘 구조에 대한 예상이며 실제 실행 시간과 메모리를 측정한 결과는 아니다. 검증하려면 같은 데이터 분포에서 1천, 1만, 10만 건을 생성해 각 명령에 걸린 시간을 time.perf_counter로, Python 할당 메모리를 tracemalloc으로 기록하고, 프로세스 RSS 및 임시 파일 크기도 비교한다. tracemalloc은 전체 프로세스 메모리와 동일하지 않다. 같은 조건에서 K와 검색 일치 비율을 바꾸어 반복 측정한다.
 
 ## A15. 평가 대비 핵심 질문과 답변
 
 1. **왜 JSONL인가?** 독립 거래를 한 줄씩 추가하고 파싱하며 배열 태그도 자연스럽게 표현할 수 있어서다.
 2. **제너레이터는 10만 건 중 필요한 데이터만 읽는가?** 조건이나 인덱스가 없다면 모두 읽는다. 한 번에 보유하는 객체 수와 처리 시작 시점을 개선한다.
-3. **왜 목록은 힙이고 검색은 SQLite인가?** 목록은 K건만 필요하지만 검색은 일치 결과 전체를 정렬해야 한다.
+3. **왜 목록은 힙이고 검색은 리스트 정렬인가?** 목록은 K건만 필요하지만 검색은 일치 결과 전체를 정렬해야 한다. 검색은 구현을 단순화한 대신 결과 수에 비례하는 메모리를 사용한다.
 4. **왜 dict를 거쳐 저장하는가?** Transaction은 기본 JSON 인코더가 알지 못하는 객체이므로 외부 표현 규칙이 필요하다.
 5. **왜 임시 파일에 전체 데이터를 쓰는가?** 교체 전까지 원본을 유지하면서 수정 결과를 완성하기 위해서다.
 6. **import를 두 번 하면?** 새 ID가 매번 발급되어 중복될 수 있다. UUID와 멱등성은 서로 다른 개념이다.
@@ -1153,7 +1965,7 @@ N = 전체 거래 수, K = 목록 제한 건수, M = 검색 일치 건수, C = �
 이번 미션은 콘솔 프로그램이지만 실제 백엔드 서비스에서도 반복되는 데이터 저장 방식 선택, 오류 처리, 메모리 사용, 정합성 문제를 작은 규모에서 경험할 수 있는 과제다.
 
 
-## 17. DB(SQlite 삭제한다면?)
+## 17. SQLite 제거 리팩토링 기록
 
 1. 수정한 파일
 | 파일 | 변경 내용 |
